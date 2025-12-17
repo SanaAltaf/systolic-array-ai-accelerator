@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+
+# Backup files
+*.bak
+*~
+
+# Simulation/build artifacts
+sim
+sim_*
+build/
+*.vvp
+*.out
+*.log
+
+# EDA tool outputs (if any)
+*.jou
+*.str
+*.rpt
+*.cache/
+*.runs/
+*.sim/
+
+# Temporary
+*.tmp
+
