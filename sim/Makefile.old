@@ -1,0 +1,38 @@
+# Makefile for systolic array PE simulation
+
+TOP ?= tb_pe_simple
+RTL := ../rtl/pe.sv
+TB  := ../tb/$(TOP).sv
+WAV := ../waves
+
+all: run
+
+build:
+	@mkdir -p obj_dir $(WAV)
+	verilator -Wall --cc --exe --build \
+	  --trace -o sim_pe \
+	  tb_driver.cpp $(TB) $(RTL)
+
+run: build
+	@./obj_dir/sim_pe
+
+wave:
+	@if [ -f $(WAV)/pe.vcd ]; then \
+		gtkwave $(WAV)/pe.vcd & \
+	else \
+		echo "No waveform file found. Run 'make run' first."; \
+	fi
+
+clean:
+	rm -rf obj_dir $(WAV)/*.vcd $(WAV)/*.fst
+
+help:
+	@echo "Systolic Array PE Simulation"
+	@echo "=============================="
+	@echo "make build  - Compile the design"
+	@echo "make run    - Run simulation"
+	@echo "make wave   - View waveform in GTKWave"
+	@echo "make clean  - Clean build files"
+	@echo "make all    - Build and run (default)"
+
+.PHONY: all build run wave clean help

@@ -1,0 +1,225 @@
+// rtl/array.sv - 2×2 Systolic Array for Matrix Multiplication
+// This module connects 4 PEs in a grid to perform matrix multiplication in hardware
+// Similar to Google TPU and NVIDIA Tensor Cores architecture
+
+module array #(
+  parameter int DW = 16,    // Data width for inputs (16-bit signed)
+  parameter int AW = 32,    // Accumulator width (32-bit to avoid overflow)
+  parameter int SIZE = 2    // Array dimension (2×2 grid)
+)(
+  input  logic                       clk,         // Clock signal
+  input  logic                       rst,         // Reset signal (active high)
+  input  logic                       clear_acc,   // Clear all accumulators
+  input  logic                       valid_in,    // Valid data indicator
+  
+  // Matrix A inputs (fed from LEFT side)
+  // a_in[0] = first row of matrix A
+  // a_in[1] = second row of matrix A
+  input  logic signed [DW-1:0]       a_in [SIZE-1:0],
+  
+  // Matrix B inputs (fed from TOP)
+  // b_in[0] = first column of matrix B
+  // b_in[1] = second column of matrix B
+  input  logic signed [DW-1:0]       b_in [SIZE-1:0],
+  
+  // Output: 2×2 result matrix C = A × B
+  // c_out[i][j] = result at row i, column j
+  output logic signed [AW-1:0]       c_out [SIZE-1:0][SIZE-1:0]
+);
+
+  // ============================================================================
+  // INTERNAL WIRING
+  // ============================================================================
+  
+  // Horizontal data flow (A matrix flows left to right)
+  // a_wire[row][col] carries A data horizontally
+  // Extra column (SIZE:0 instead of SIZE-1:0) for outputs from rightmost PEs
+  logic signed [DW-1:0] a_wire [SIZE-1:0][SIZE:0];
+  
+  // Vertical data flow (B matrix flows top to bottom)
+  // b_wire[row][col] carries B data vertically
+  // Extra row (SIZE:0 instead of SIZE-1:0) for outputs from bottom PEs
+  logic signed [DW-1:0] b_wire [SIZE:0][SIZE-1:0];
+  
+  // Valid signal propagation through the array
+  logic valid_wire [SIZE:0][SIZE:0];
+  
+  // ============================================================================
+  // DATA SKEWING REGISTERS
+  // ============================================================================
+  
+  // WHY SKEWING?
+  // For correct matrix multiplication, each PE needs to receive the right
+  // pair of elements at the right time. Without skewing, all data arrives
+  // simultaneously and PEs multiply wrong pairs.
+  //
+  // SKEWING PATTERN for 2×2:
+  //   Row 0: No delay (data enters immediately)
+  //   Row 1: 1 cycle delay (data enters 1 cycle later)
+  //   Col 0: No delay
+  //   Col 1: 1 cycle delay
+  
+  // Skewed A inputs (horizontal - rows)
+  logic signed [DW-1:0] a_skewed [SIZE-1:0];
+  
+  // Skewed B inputs (vertical - columns)
+  logic signed [DW-1:0] b_skewed [SIZE-1:0];
+  
+  // Skewed valid signals
+  logic valid_skewed [SIZE-1:0];
+  
+  // A matrix skewing: Row 0 has no delay, Row 1 has 1 cycle delay
+  // Temporary register for delaying row 1
+  logic signed [DW-1:0] a_delay_reg;
+  
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      a_skewed[0] <= '0;
+      a_skewed[1] <= '0;
+      a_delay_reg <= '0;
+    end else begin
+      // Row 0: Direct connection (no delay)
+      a_skewed[0] <= a_in[0];
+      
+      // Row 1: Delayed by 1 cycle
+      a_delay_reg <= a_in[1];    // First register stage
+      a_skewed[1] <= a_delay_reg; // Second stage (total 1 cycle delay)
+    end
+  end
+  
+  // B matrix skewing: Col 0 has no delay, Col 1 has 1 cycle delay
+  // Temporary register for delaying col 1
+  logic signed [DW-1:0] b_delay_reg;
+  
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      b_skewed[0] <= '0;
+      b_skewed[1] <= '0;
+      b_delay_reg <= '0;
+    end else begin
+      // Col 0: Direct connection (no delay)
+      b_skewed[0] <= b_in[0];
+      
+      // Col 1: Delayed by 1 cycle
+      b_delay_reg <= b_in[1];    // First register stage
+      b_skewed[1] <= b_delay_reg; // Second stage (total 1 cycle delay)
+    end
+  end
+  
+  // Valid signal skewing (follows the data)
+  logic valid_delay_reg;
+  
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      valid_skewed[0] <= '0;
+      valid_skewed[1] <= '0;
+      valid_delay_reg <= '0;
+    end else begin
+      valid_skewed[0] <= valid_in;
+      valid_delay_reg <= valid_in;
+      valid_skewed[1] <= valid_delay_reg;
+    end
+  end
+  
+  // ============================================================================
+  // CONNECT SKEWED INPUTS TO ARRAY BOUNDARIES
+  // ============================================================================
+  
+  // Left boundary: Feed skewed A data into first column of PEs
+  assign a_wire[0][0] = a_skewed[0];  // Top-left PE gets row 0 data
+  assign a_wire[1][0] = a_skewed[1];  // Bottom-left PE gets row 1 data (delayed)
+  
+  // Top boundary: Feed skewed B data into first row of PEs
+  assign b_wire[0][0] = b_skewed[0];  // Top-left PE gets col 0 data
+  assign b_wire[0][1] = b_skewed[1];  // Top-right PE gets col 1 data (delayed)
+  
+  // Valid signals at boundaries
+  assign valid_wire[0][0] = valid_skewed[0];
+  assign valid_wire[1][0] = valid_skewed[1];
+  
+  // ============================================================================
+  // PE ARRAY INSTANTIATION (2×2 GRID)
+  // ============================================================================
+  
+  // Generate a 2×2 grid of Processing Elements
+  // Each PE:
+  //   - Takes a_in and b_in
+  //   - Computes: acc = acc + (a_in × b_in)
+  //   - Forwards a_in → a_out (horizontal flow)
+  //   - Forwards b_in → b_out (vertical flow)
+  
+  genvar i, j;
+  generate
+    for (i = 0; i < SIZE; i++) begin : row
+      for (j = 0; j < SIZE; j++) begin : col
+        
+        // Instantiate one PE at position [i][j]
+        pe #(
+          .DW(DW),
+          .AW(AW)
+        ) pe_inst (
+          // Clock and control
+          .clk(clk),
+          .rst(rst),
+          .clear_acc(clear_acc),
+          .valid_in(valid_wire[i][j]),
+          
+          // Data inputs (from left and top neighbors)
+          .a_in(a_wire[i][j]),      // Horizontal input from left
+          .b_in(b_wire[i][j]),      // Vertical input from top
+          
+          // Data outputs (to right and bottom neighbors)
+          .a_out(a_wire[i][j+1]),   // Horizontal output to right
+          .b_out(b_wire[i+1][j]),   // Vertical output to bottom
+          
+          // Accumulator output (result for this position)
+          .acc_out(c_out[i][j]),
+          
+          // Valid output
+          .valid_out(valid_wire[i+1][j+1])
+        );
+        
+      end // col
+    end // row
+  endgenerate
+  
+  // ============================================================================
+  // ARCHITECTURE EXPLANATION
+  // ============================================================================
+  
+  /*
+   * DATA FLOW VISUALIZATION:
+   *
+   *        b[0][0]    b[0][1]
+   *           ↓          ↓
+   *           ↓(delayed) ↓
+   * a[0][0]→[PE00]────→[PE01]  →  c[0][0], c[0][1]
+   *           ↓          ↓
+   * a[1][0]→[PE10]────→[PE11]  →  c[1][0], c[1][1]
+   * (delayed) ↓          ↓
+   *
+   * TIMING EXAMPLE for C[0][0] = A[0][0]×B[0][0] + A[0][1]×B[1][0]:
+   *
+   * Cycle 0: a[0][0]=1, b[0][0]=5 enter PE00
+   *          PE00 computes: 1×5 = 5
+   *          PE00.acc = 5
+   *
+   * Cycle 1: a[0][1]=2, b[1][0]=7 enter PE00
+   *          PE00 computes: 2×7 = 14
+   *          PE00.acc = 5 + 14 = 19 ✓
+   *
+   * Similarly, each PE computes its matrix element over multiple cycles.
+   *
+   * MATRIX MULTIPLICATION MAPPING:
+   *
+   * C[i][j] = Σ(k=0 to 1) A[i][k] × B[k][j]
+   *
+   * PE[0][0] computes C[0][0] = A[0][0]×B[0][0] + A[0][1]×B[1][0] = 1×5 + 2×7 = 19
+   * PE[0][1] computes C[0][1] = A[0][0]×B[0][1] + A[0][1]×B[1][1] = 1×6 + 2×8 = 22
+   * PE[1][0] computes C[1][0] = A[1][0]×B[0][0] + A[1][1]×B[1][0] = 3×5 + 4×7 = 43
+   * PE[1][1] computes C[1][1] = A[1][0]×B[0][1] + A[1][1]×B[1][1] = 3×6 + 4×8 = 50
+   */
+
+endmodule
+
+
